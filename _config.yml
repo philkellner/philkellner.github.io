@@ -1,4 +1,4 @@
-# Jekyll configuration for terminal-style resume
+# Jekyll configuration for resume
 
 markdown: kramdown
 highlighter: rouge
