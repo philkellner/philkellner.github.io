@@ -74,7 +74,9 @@ function statePerCheck(p, s) {
 function compute(d) {
   const people = d.people.map(p => {
     const gross = p.gross * p.periods + p.bonus;
-    const wages = gross - (p.k401 + p.s125 + p.dcfsa) * p.periods - p.bonus401k;
+    // extraK is already inside k401; count it only for paychecks still to come
+    const wages = gross - (p.k401 + p.s125 + p.dcfsa) * p.periods - p.bonus401k
+      + (p.extraK || 0) * (p.periods - p.left);
     const medicare = gross - (p.s125 + p.dcfsa) * p.periods;
     const fedCalc = fedPerCheck(p), stCalc = statePerCheck(p, d.state);
     const fedCheck = p.useStub ? p.fedStub : fedCalc;
@@ -142,7 +144,43 @@ function compute(d) {
     fedHarbor: harbor(fedTax, h.priorFed, h.priorAgi > 150000 ? 1.1 : 1),
     stHarbor: harbor(ilTax, h.priorSt, 1) };
 }
-if (typeof module !== 'undefined') module.exports = { C, tax, fedPerCheck, statePerCheck, compute };
+// Most extra 401(k) each person can still add per remaining paycheck.
+function room401k(p) {
+  const limit = C.k401 + (p.age >= 60 && p.age <= 63 ? C.catch60 : p.age >= 50 ? C.catch50 : 0);
+  if (!p.left) return 0;
+  const byLimit = (limit - p.k401 * p.periods - p.bonus401k) / p.left;
+  return Math.max(0, Math.min(byLimit, p.gross - p.k401 - p.s125 - p.dcfsa));
+}
+
+// Result of using a share (0 to 1) of everyone's remaining 401(k) room.
+function with401k(d, share) {
+  const extra = d.people.map(p => share * room401k(p));
+  const people = d.people.map((p, i) => {
+    const more = { ...p, k401: p.k401 + extra[i], extraK: extra[i] };
+    // Stub-based projection: move the stub by the change payroll tables would make.
+    more.fedStub = p.fedStub + fedPerCheck(more) - fedPerCheck(p);
+    more.stStub = p.stStub + statePerCheck(more, d.state) - statePerCheck(p, d.state);
+    return more;
+  });
+  const base = compute(d), r = compute({ ...d, people });
+  const gap = r.fedTax + d.plan.cushion - r.fedPaid;
+  const added = d.people.reduce((a, p, i) => a + extra[i] * p.left, 0);
+  // Change in household take-home pay over the remaining paychecks
+  const takeHome = -added + (base.fedPaid - r.fedPaid) + (base.stPaid - r.stPaid) - Math.max(0, gap);
+  return { extra, added, gap, takeHome };
+}
+
+// Smallest share of the room that closes the federal gap, or null if maxing out is not enough.
+function solve401k(d) {
+  if (with401k(d, 1).gap > 0) return null;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 40; i++) {
+    const mid = (lo + hi) / 2;
+    if (with401k(d, mid).gap > 0) lo = mid; else hi = mid;
+  }
+  return hi;
+}
+if (typeof module !== 'undefined') module.exports = { C, tax, fedPerCheck, statePerCheck, compute, room401k, with401k, solve401k };
 </script>
 
 <script>
@@ -227,6 +265,30 @@ function advice(label, extraKey, gap, p, stepThree) {
   return msg + '</p>';
 }
 
+function plan401k(d, r, names) {
+  const left = d.people[d.plan.who].left;
+  if (r.fedTax + d.plan.cushion <= r.fedPaid) return '';
+  if (!d.people.some(p => room401k(p) > 0))
+    return '<h3>Using more 401(k)</h3><p>No 401(k) room is left to add.</p>';
+  const need = solve401k(d);
+  const line = share => {
+    const x = with401k(d, share);
+    return [share === need ? 'Closes the gap' : `${Math.round(share * 100)}% of room`,
+      ...x.extra.map(money), money(x.added), money(Math.max(0, x.gap)),
+      left ? money(Math.ceil(d.people[d.plan.who].w4c + Math.max(0, x.gap) / left)) : '-',
+      money(x.takeHome)];
+  };
+  const shares = [0, .25, .5, .75, 1];
+  if (need !== null) shares.push(need);
+  shares.sort((a, b) => a - b);
+  const verdict = need === null
+    ? `<strong>401(k) alone will not close the gap.</strong> Even maxed out you would still be short about ${money(with401k(d, 1).gap)}; cover that with W-4 line 4(c).`
+    : `<strong>401(k) alone can close the gap</strong> with about ${money(with401k(d, need).added)} more over the year.`;
+  return `<h3>Using more 401(k)</h3><p>${verdict}</p>`
+    + rows([['Option', ...names.map(n => `${n}: more 401(k) per check`), 'More 401(k) total', 'Still short', `4(c) to set (${names[d.plan.who]})`, 'Take-home change'], ...shares.map(line)])
+    + '<p><small>Extra 401(k) is split in proportion to each person\'s remaining room. It lowers your tax but also lowers payroll withholding, which is why "Still short" falls slowly. Take-home change covers the rest of 2027 and includes any added 4(c). Pre-tax only: Roth 401(k) does not help. If you are 50 or older with high prior-year wages, catch-up contributions must be Roth, so lower the result by that amount. Check that your plan allows the percentage needed.</small></p>';
+}
+
 function render() {
   const d = data(), r = compute(d), who = d.plan.who;
   const names = d.people.map((p, i) => esc(p.name || `Spouse ${i+1}`));
@@ -248,6 +310,7 @@ function render() {
   document.getElementById('out').innerHTML =
     `<div class="box">${advice('Federal', 'w4c', fedGap, target, true)}${advice('Illinois', 'ilx', stGap, target, false)}
      <p><small>Change is for ${names[who]}, spread over ${target.left} paychecks.</small></p></div>`
+    + plan401k(d, r, names)
     + warnings.map(w => `<p class="warn">⚠ ${w}</p>`).join('')
     + rows([['', 'Federal', 'Illinois'],
       ['Estimated 2027 tax', money(r.fedTax), money(r.ilTax)],
