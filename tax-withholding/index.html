@@ -229,7 +229,7 @@ const PRIOR = [
 ];
 const STATE = [['rate','Illinois rate %',4.95], ['exempt','Illinois exemption per person',3025]];
 const PLAN = [
-  ['who','Adjust the W-4 of',0,[[0,'Spouse 1'],[1,'Spouse 2']]],
+  ['split','Split the extra withholding',0,[[0,'Evenly: half each'],[1,'In proportion to pay'],[2,'All on Spouse 1'],[3,'All on Spouse 2']]],
   ['cushion','Extra refund cushion wanted (federal)',0]
 ];
 
@@ -265,8 +265,18 @@ function advice(label, extraKey, gap, p, stepThree) {
   return msg + '</p>';
 }
 
+// Each person's share of a shortfall. Someone with no paychecks left gets none.
+function shares2(d) {
+  const mode = d.plan.split;
+  let w = mode === 1 ? d.people.map(p => p.gross * p.periods)
+    : mode === 2 ? [1, 0] : mode === 3 ? [0, 1] : d.people.map(p => p.gross ? 1 : 0);
+  w = w.map((x, i) => d.people[i].left ? x : 0);
+  const total = w[0] + w[1];
+  return total ? w.map(x => x / total) : [0, 0];
+}
+
 function plan401k(d, r, names) {
-  const left = d.people[d.plan.who].left;
+  const w = shares2(d);
   if (r.fedTax + d.plan.cushion <= r.fedPaid) return '';
   if (!d.people.some(p => room401k(p) > 0))
     return '<h3>Using more 401(k)</h3><p>No 401(k) room is left to add.</p>';
@@ -275,7 +285,7 @@ function plan401k(d, r, names) {
     const x = with401k(d, share);
     return [share === need ? 'Closes the gap' : `${Math.round(share * 100)}% of room`,
       ...x.extra.map(money), money(x.added), money(Math.max(0, x.gap)),
-      left ? money(Math.ceil(d.people[d.plan.who].w4c + Math.max(0, x.gap) / left)) : '-',
+      ...d.people.map((p, i) => p.left ? money(Math.ceil(p.w4c + Math.max(0, x.gap) * w[i] / p.left)) : '-'),
       money(x.takeHome)];
   };
   const shares = [0, .25, .5, .75, 1];
@@ -285,16 +295,15 @@ function plan401k(d, r, names) {
     ? `<strong>401(k) alone will not close the gap.</strong> Even maxed out you would still be short about ${money(with401k(d, 1).gap)}; cover that with W-4 line 4(c).`
     : `<strong>401(k) alone can close the gap</strong> with about ${money(with401k(d, need).added)} more over the year.`;
   return `<h3>Using more 401(k)</h3><p>${verdict}</p>`
-    + rows([['Option', ...names.map(n => `${n}: more 401(k) per check`), 'More 401(k) total', 'Still short', `4(c) to set (${names[d.plan.who]})`, 'Take-home change'], ...shares.map(line)])
+    + rows([['Option', ...names.map(n => `${n}: more 401(k) per check`), 'More 401(k) total', 'Still short', ...names.map(n => `${n}: 4(c) to set`), 'Take-home change'], ...shares.map(line)])
     + '<p><small>Extra 401(k) is split in proportion to each person\'s remaining room. It lowers your tax but also lowers payroll withholding, which is why "Still short" falls slowly. Take-home change covers the rest of 2027 and includes any added 4(c). Pre-tax only: Roth 401(k) does not help. If you are 50 or older with high prior-year wages, catch-up contributions must be Roth, so lower the result by that amount. Check that your plan allows the percentage needed.</small></p>';
 }
 
 function render() {
-  const d = data(), r = compute(d), who = d.plan.who;
+  const d = data(), r = compute(d), w = shares2(d);
   const names = d.people.map((p, i) => esc(p.name || `Spouse ${i+1}`));
   if (!r.people.some(p => p.gross)) { document.getElementById('out').textContent = 'Enter gross pay to see results.'; return; }
   const fedGap = r.fedTax + d.plan.cushion - r.fedPaid, stGap = r.ilTax - r.stPaid;
-  const target = d.people[who];
   const warnings = [];
   d.people.forEach((p, i) => {
     const k = p.k401 * p.periods + p.bonus401k;
@@ -308,8 +317,10 @@ function render() {
   if (r.taxable > 600000 && d.house.gains) warnings.push('The 20% capital gains rate is not modeled, so tax on gains may be understated.');
 
   document.getElementById('out').innerHTML =
-    `<div class="box">${advice('Federal', 'w4c', fedGap, target, true)}${advice('Illinois', 'ilx', stGap, target, false)}
-     <p><small>Change is for ${names[who]}, spread over ${target.left} paychecks.</small></p></div>`
+    `<div class="box">${d.people.map((p, i) => w[i]
+       ? advice(`${names[i]}, federal`, 'w4c', fedGap * w[i], p, true)
+         + advice(`${names[i]}, Illinois`, 'ilx', stGap * w[i], p, false) : '').join('')}
+     <p><small>Each person's change is spread over their own remaining paychecks.</small></p></div>`
     + plan401k(d, r, names)
     + warnings.map(w => `<p class="warn">⚠ ${w}</p>`).join('')
     + rows([['', 'Federal', 'Illinois'],
