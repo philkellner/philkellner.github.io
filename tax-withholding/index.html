@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Blocks every network request from this page: no scripts, images, fonts, fetches or form posts. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2027 Withholding Check (offline)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 16px; }
+  fieldset { margin: 0 0 16px; border: 1px solid #8886; border-radius: 8px; }
+  legend { font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px 16px; }
+  label { display: flex; flex-direction: column; justify-content: flex-end; font-size: 13px; }
+  input, select, button { font: inherit; padding: 6px; }
+  .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0 16px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 12px; }
+  td, th { border-bottom: 1px solid #8884; padding: 4px 8px; text-align: right; }
+  td:first-child, th:first-child { text-align: left; }
+  .box { border: 2px solid #38f; border-radius: 8px; padding: 0 16px; margin-bottom: 12px; }
+  .warn { color: #c60; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>2027 Withholding Check</h1>
+<p><strong>Runs entirely on this computer.</strong> Nothing is sent or stored automatically. Closing the page erases what you typed unless you press <em>Save to file</em>. That file holds your pay details in plain text, so keep it somewhere private.</p>
+<p><small>Married filing jointly, two W-2 earners. An estimate, not tax advice.</small></p>
+<p><button id="save">Save to file</button> <label style="display:inline">Load saved file <input type="file" id="load" accept=".json"></label></p>
+<form id="f" autocomplete="off"></form>
+<h2>Results</h2>
+<div id="out"></div>
+
+<script id="engine">
+// Tax year 2027. Federal: Rev. Proc. 2026-35 and Pub. 15-T. Illinois: IL-700-T (2027).
+const C = {
+  std: 33200,
+  mfj:    [[0,.10],[25600,.12],[104050,.22],[218250,.24],[416650,.32],[529100,.35],[793650,.37]],
+  single: [[0,.10],[12800,.12],[52025,.22],[109125,.24],[208325,.32],[264550,.35],[661375,.37]],
+  w4: { mfj: {std:33200, adj:12900}, single: {std:16600, adj:8600} },
+  ltcg0: 102100,
+  ctc: 2300, ctcRefund: 1800, odc: 500, ctcPhase: 400000,
+  salt: 40804, saltPhase: 510050, saltFloor: 10000,
+  k401: 25500, catch50: 8500, catch60: 11750, dcfsa: 7500
+};
+
+function tax(income, brackets, offset = 0, scale = 1) {
+  let t = 0;
+  for (let i = 0; i < brackets.length; i++) {
+    const lo = offset + brackets[i][0] * scale;
+    const hi = i + 1 < brackets.length ? offset + brackets[i+1][0] * scale : Infinity;
+    if (income > lo) t += (Math.min(income, hi) - lo) * brackets[i][1];
+  }
+  return t;
+}
+
+// Pub. 15-T annual percentage method, W-4 from 2020 or later.
+function fedPerCheck(p) {
+  const n = p.periods, w = C.w4[p.status];
+  const wage = p.gross - p.k401 - p.s125 - p.dcfsa;
+  const annual = Math.max(0, wage * n + p.w4a - p.w4b - (p.step2 ? 0 : w.adj));
+  const offset = p.step2 ? w.std / 2 : w.std - w.adj;
+  const t = tax(annual, C[p.status], offset, p.step2 ? .5 : 1);
+  return Math.max(0, t - p.w3) / n + p.w4c;
+}
+
+function statePerCheck(p, s) {
+  const wage = p.gross - p.k401 - p.s125 - p.dcfsa;
+  const exempt = (p.il1 * s.exempt + p.il2 * 1000) / p.periods;
+  return Math.max(0, wage - exempt) * s.rate / 100 + p.ilx;
+}
+
+function compute(d) {
+  const people = d.people.map(p => {
+    const gross = p.gross * p.periods + p.bonus;
+    const wages = gross - (p.k401 + p.s125 + p.dcfsa) * p.periods - p.bonus401k;
+    const medicare = gross - (p.s125 + p.dcfsa) * p.periods;
+    const fedCalc = fedPerCheck(p), stCalc = statePerCheck(p, d.state);
+    const fedCheck = p.useStub ? p.fedStub : fedCalc;
+    const stCheck = p.useStub ? p.stStub : stCalc;
+    return { gross, wages, medicare, fedCalc, stCalc, fedCheck, stCheck,
+      fedTotal: p.fedDone + fedCheck * p.left + p.bonusFed,
+      stTotal: p.stDone + stCheck * p.left + p.bonusSt };
+  });
+  const sum = k => people.reduce((a, p) => a + p[k], 0);
+  const h = d.house;
+  const agi = sum('wages') + h.other + h.interest + h.gains;
+  const fsa = d.people.reduce((a, p) => a + p.dcfsa * p.periods, 0);
+
+  // Illinois
+  const kidsAll = h.kids + h.otherDeps;
+  const ilExempt = agi > 500000 ? 0 : (2 + kidsAll) * d.state.exempt;
+  let ilTax = Math.max(0, agi - ilExempt) * d.state.rate / 100;
+  const ilPropCredit = agi > 500000 ? 0 : Math.min(ilTax, h.propTax * .05);
+  ilTax -= ilPropCredit;
+
+  // Federal deductions
+  const saltCap = Math.max(C.saltFloor, C.salt - .30 * Math.max(0, agi - C.saltPhase));
+  const salt = Math.min(saltCap, ilTax + h.propTax);
+  const charityItem = Math.max(0, h.charity - .005 * agi);
+  let itemized = h.mortgage + salt + charityItem + h.otherItem;
+  const top = C.mfj[6][0];
+  if (agi - itemized > top || agi > top)
+    itemized -= 2/37 * Math.max(0, Math.min(itemized, agi - top));
+  const standard = C.std + Math.min(2000, h.charity);
+  const deduction = Math.max(standard, itemized);
+  const taxable = Math.max(0, agi - deduction);
+
+  // Qualified dividends and long-term gains: 0% / 15%
+  const pref = Math.min(h.gains, taxable), ordinary = taxable - pref;
+  const at15 = Math.max(0, taxable - Math.max(ordinary, C.ltcg0));
+  const incomeTax = Math.min(tax(ordinary, C.mfj) + .15 * at15, tax(taxable, C.mfj));
+
+  // Child and dependent care credit
+  let rate = agi <= 15000 ? 50 : Math.max(35, 50 - Math.ceil((agi - 15000) / 2000));
+  if (agi > 150000) rate = Math.max(20, 35 - Math.ceil((agi - 150000) / 4000));
+  const careLimit = h.careKids >= 2 ? 6000 : h.careKids === 1 ? 3000 : 0;
+  const careBase = Math.max(0, Math.min(careLimit - fsa, h.care - fsa,
+                                        ...people.map(p => p.wages)));
+  const careCredit = Math.min(incomeTax, careBase * rate / 100);
+
+  // Child tax credit and credit for other dependents
+  const phase = 50 * Math.ceil(Math.max(0, agi - C.ctcPhase) / 1000);
+  const ctcAll = Math.max(0, h.kids * C.ctc + h.otherDeps * C.odc - phase);
+  const ctcUsed = Math.min(incomeTax - careCredit, ctcAll);
+  const ctcRefund = Math.min(ctcAll - ctcUsed, h.kids * C.ctcRefund,
+                             Math.max(0, sum('medicare') - 2500) * .15);
+
+  const addMedicare = .009 * Math.max(0, sum('medicare') - 250000);
+  const medicareWithheld = people.reduce((a, p) => a + .009 * Math.max(0, p.medicare - 200000), 0);
+  const niit = .038 * Math.max(0, Math.min(h.interest + h.gains, agi - 250000));
+
+  const fedTax = incomeTax - careCredit - ctcUsed - ctcRefund + addMedicare + niit - h.otherCredit;
+  const fedPaid = sum('fedTotal') + medicareWithheld + h.fedEst;
+  const stPaid = sum('stTotal') + h.stEst;
+
+  // Penalty safe harbor: smaller of 90% of this year or 100%/110% of last year
+  const harbor = (now, prior, pct) => prior > 0 ? Math.min(.9 * now, pct * prior) : .9 * now;
+  return { people, agi, standard, itemized, deduction, taxable, incomeTax, careCredit,
+    ctc: ctcUsed + ctcRefund, addMedicare, niit, fedTax, fedPaid, ilTax, ilPropCredit, stPaid, fsa,
+    fedHarbor: harbor(fedTax, h.priorFed, h.priorAgi > 150000 ? 1.1 : 1),
+    stHarbor: harbor(ilTax, h.priorSt, 1) };
+}
+if (typeof module !== 'undefined') module.exports = { C, tax, fedPerCheck, statePerCheck, compute };
+</script>
+
+<script>
+// [key, label, default]
+const PERSON = [
+  ['name','Label (optional)',''],
+  ['periods','Pay schedule',26,[[52,'Weekly (52)'],[26,'Every 2 weeks (26)'],[24,'Twice a month (24)'],[12,'Monthly (12)']]],
+  ['gross','Gross pay per paycheck',0],
+  ['k401','Pre-tax 401(k) per paycheck (not Roth)',0],
+  ['s125','Pre-tax health / HSA per paycheck',0],
+  ['dcfsa','Dependent care FSA per paycheck',0],
+  ['left','2027 paychecks still to come',26],
+  ['status','W-4 filing box','mfj',[['mfj','Married filing jointly'],['single','Single or married filing separately']]],
+  ['step2','W-4 Step 2 box (two jobs) checked?',0,[[0,'No'],[1,'Yes']]],
+  ['w3','W-4 Step 3 credits (yearly $)',0],
+  ['w4a','W-4 4(a) other income (yearly)',0],
+  ['w4b','W-4 4(b) deductions (yearly)',0],
+  ['w4c','W-4 4(c) extra per paycheck',0],
+  ['il1','IL-W-4 line 1 allowances',1],
+  ['il2','IL-W-4 line 2 allowances',0],
+  ['ilx','IL-W-4 extra per paycheck',0],
+  ['useStub','Project withholding from',0,[[0,'W-4 entries (2027 tables)'],[1,'Stub amounts below']]],
+  ['fedStub','Federal tax on last 2026 stub',0],
+  ['stStub','Illinois tax on last 2026 stub',0],
+  ['bonus','Expected 2027 bonus / RSU pay',0],
+  ['bonus401k','401(k) taken from that bonus',0],
+  ['bonusFed','Federal tax withheld on bonus',0],
+  ['bonusSt','Illinois tax withheld on bonus',0],
+  ['fedDone','2027 federal already withheld (mid-year checks)',0],
+  ['stDone','2027 Illinois already withheld (mid-year checks)',0],
+  ['age','Age at end of 2027 (401k limit check)',40]
+];
+const HOUSE = [
+  ['kids','Children under 17',0], ['otherDeps','Other dependents',0],
+  ['careKids','Children under 13 in paid care',0], ['care','Child care cost for the year',0],
+  ['mortgage','Mortgage interest for the year (Form 1098)',0], ['propTax','Property taxes for the year',0],
+  ['charity','Cash donations',0], ['otherItem','Other itemized deductions',0],
+  ['interest','Interest and ordinary dividends',0], ['gains','Qualified dividends + long-term gains',0],
+  ['other','Other taxable income',0], ['otherCredit','Other federal credits',0],
+  ['fedEst','Federal estimated payments',0], ['stEst','Illinois estimated payments',0]
+];
+const PRIOR = [
+  ['priorAgi','2026 federal AGI (1040 line 11)',0],
+  ['priorFed','2026 total federal tax (1040 line 24)',0],
+  ['priorSt','2026 Illinois tax after credits',0]
+];
+const STATE = [['rate','Illinois rate %',4.95], ['exempt','Illinois exemption per person',3025]];
+const PLAN = [
+  ['who','Adjust the W-4 of',0,[[0,'Spouse 1'],[1,'Spouse 2']]],
+  ['cushion','Extra refund cushion wanted (federal)',0]
+];
+
+const field = (id, [k, label, def, opts]) => `<label>${label}` + (opts
+  ? `<select id="${id}.${k}">${opts.map(([v,t]) => `<option value="${v}"${v===def?' selected':''}>${t}</option>`).join('')}</select>`
+  : `<input id="${id}.${k}" ${k==='name'?'type="text"':'type="number" step="any"'} value="${def}">`) + '</label>';
+const set = (title, id, list) => `<fieldset><legend>${title}</legend><div class="grid">${list.map(f => field(id, f)).join('')}</div></fieldset>`;
+const form = document.getElementById('f');
+form.innerHTML = `<div class="two">${set('Spouse 1 paycheck','p0',PERSON)}${set('Spouse 2 paycheck','p1',PERSON)}</div>`
+  + set('Household, full year 2027','h',HOUSE) + set('From your 2026 return (safe harbor)','r',PRIOR)
+  + set('Illinois settings','s',STATE) + set('Plan','n',PLAN);
+
+const read = (id, list) => Object.fromEntries(list.map(([k]) => {
+  const v = document.getElementById(`${id}.${k}`).value;
+  return [k, k === 'name' || k === 'status' ? v : (Number(v) || 0)];
+}));
+const data = () => ({ people: [read('p0',PERSON), read('p1',PERSON)],
+  house: { ...read('h',HOUSE), ...read('r',PRIOR) }, state: read('s',STATE), plan: read('n',PLAN) });
+
+const money = x => (x < 0 ? '-$' : '$') + Math.abs(Math.round(x)).toLocaleString('en-US');
+const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+const rows = list => `<table>${list.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
+
+function advice(label, extraKey, gap, p, stepThree) {
+  if (!p.left) return `<p>${label}: no paychecks left to adjust.</p>`;
+  const per = gap / p.left, now = p[extraKey];
+  if (gap > 0) return `<p><strong>${label}: short about ${money(gap)}.</strong> Set ${stepThree ? 'W-4 line 4(c)' : 'IL-W-4 extra per paycheck'} to <strong>${money(Math.ceil(now + per))}</strong>.</p>`;
+  if (-gap < 100) return `<p><strong>${label}: on target.</strong></p>`;
+  let msg = `<p><strong>${label}: over by about ${money(-gap)}</strong> (that would be your refund). `;
+  if (now + per >= 0) msg += `To stop over-withholding, lower the extra per paycheck to ${money(Math.floor(now + per))}.`;
+  else if (stepThree) msg += `To stop over-withholding, set extra to $0 and add about ${money((-per - now) * p.periods)} to W-4 Step 3.`;
+  else msg += 'Keeping it is safe. To reduce it, review IL-W-4 allowances.';
+  return msg + '</p>';
+}
+
+function render() {
+  const d = data(), r = compute(d), who = d.plan.who;
+  const names = d.people.map((p, i) => esc(p.name || `Spouse ${i+1}`));
+  if (!r.people.some(p => p.gross)) { document.getElementById('out').textContent = 'Enter gross pay to see results.'; return; }
+  const fedGap = r.fedTax + d.plan.cushion - r.fedPaid, stGap = r.ilTax - r.stPaid;
+  const target = d.people[who];
+  const warnings = [];
+  d.people.forEach((p, i) => {
+    const k = p.k401 * p.periods + p.bonus401k;
+    const limit = C.k401 + (p.age >= 60 && p.age <= 63 ? C.catch60 : p.age >= 50 ? C.catch50 : 0);
+    if (k > limit) warnings.push(`${names[i]}: 401(k) of ${money(k)} is over the 2027 limit of ${money(limit)}.`);
+    if (p.fedStub && Math.abs(r.people[i].fedCalc - p.fedStub) > .1 * p.fedStub)
+      warnings.push(`${names[i]}: W-4 entries give ${money(r.people[i].fedCalc)} federal per check but the stub shows ${money(p.fedStub)}. Check the W-4 boxes and pre-tax amounts.`);
+    if (p.useStub && !p.fedStub) warnings.push(`${names[i]}: stub projection is selected but the federal stub amount is 0.`);
+  });
+  if (r.fsa > C.dcfsa) warnings.push(`Combined dependent care FSA of ${money(r.fsa)} is over the ${money(C.dcfsa)} household limit.`);
+  if (r.taxable > 600000 && d.house.gains) warnings.push('The 20% capital gains rate is not modeled, so tax on gains may be understated.');
+
+  document.getElementById('out').innerHTML =
+    `<div class="box">${advice('Federal', 'w4c', fedGap, target, true)}${advice('Illinois', 'ilx', stGap, target, false)}
+     <p><small>Change is for ${names[who]}, spread over ${target.left} paychecks.</small></p></div>`
+    + warnings.map(w => `<p class="warn">⚠ ${w}</p>`).join('')
+    + rows([['', 'Federal', 'Illinois'],
+      ['Estimated 2027 tax', money(r.fedTax), money(r.ilTax)],
+      ['Projected withholding and payments', money(r.fedPaid), money(r.stPaid)],
+      ['Balance due (negative = refund)', money(r.fedTax - r.fedPaid), money(r.ilTax - r.stPaid)],
+      ['Minimum to avoid an underpayment penalty', money(r.fedHarbor), money(r.stHarbor)]])
+    + rows([['Per paycheck', ...names],
+      ['Federal, from W-4 entries', ...r.people.map(p => money(p.fedCalc))],
+      ['Illinois, from IL-W-4 entries', ...r.people.map(p => money(p.stCalc))]])
+    + rows([['Federal detail', ''],
+      ['Adjusted gross income', money(r.agi)],
+      [r.itemized > r.standard ? 'Itemized deduction (beats standard)' : 'Standard deduction (beats itemizing)', money(r.deduction)],
+      ['Itemized total for comparison', money(r.itemized)],
+      ['Taxable income', money(r.taxable)],
+      ['Income tax before credits', money(r.incomeTax)],
+      ['Child care credit', money(-r.careCredit)],
+      ['Child tax / dependent credit', money(-r.ctc)],
+      ['Additional Medicare + investment tax', money(r.addMedicare + r.niit)]])
+    + '<p><small>Not modeled: AMT, self-employment, 20% gains rate, tips/overtime/senior/car-loan deductions, mortgage insurance, loan balances over $750,000, Illinois K-12 and child credits. The Illinois property tax credit assumes it continues for 2027.</small></p>';
+}
+
+form.addEventListener('input', e => {
+  const m = e.target.id.match(/^(p\d)\.periods$/);
+  if (m) document.getElementById(m[1] + '.left').value = e.target.value;
+  render();
+});
+form.addEventListener('submit', e => e.preventDefault());
+document.getElementById('save').onclick = () => {
+  const values = {};
+  form.querySelectorAll('input,select').forEach(e => values[e.id] = e.value);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(values, null, 1)], {type:'application/json'}));
+  a.download = 'withholding-2027.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+document.getElementById('load').onchange = async e => {
+  try {
+    const values = JSON.parse(await e.target.files[0].text());
+    for (const [id, v] of Object.entries(values)) {
+      const el = document.getElementById(id);
+      if (el && form.contains(el)) el.value = v;
+    }
+    render();
+  } catch { alert('That file could not be read.'); }
+};
+render();
+</script>
+</body>
+</html>
